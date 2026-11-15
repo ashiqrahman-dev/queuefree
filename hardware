@@ -1,0 +1,368 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+
+// ===============================
+// WIFI CONFIGURATION
+// ===============================
+const char* WIFI_SSID     = "iQOO Neo 10R";
+const char* WIFI_PASSWORD = "varun123";
+
+// ===============================
+// FIREBASE REST CONFIGURATION
+// ===============================
+const String DATABASE_URL  = "https://queuefree-afe5d-default-rtdb.asia-southeast1.firebasedatabase.app";
+
+const String BATHROOM_ID   = "br-1";
+const String BATHROOM_NAME = "Block A, Floor 1, Bathroom 1";
+
+const String WASHER_ID     = "wm-1";
+const String WASHER_NAME   = "Block A, Floor 1, Washing machine 1";
+
+// ===============================
+// ESP32 PIN CONFIGURATION
+// ===============================
+#define IR_BEAM_SENSOR 25    // IR Break-Beam OUT (1 = clear, 0 = broken/unpowered)
+#define REED_SENSOR    27    // HW-072 Reed Switch D0 (0 = door closed, 1 = door open)
+#define WASH_VIBRATION 32    // SW-420 Vibration Sensor DO (0 = idle, pulses 1 on vibration)
+#define LED_PIN        23    // Red LED Anode (+)
+
+// ===============================
+// TIMING & THRESHOLD CONFIGURATION
+// ===============================
+const unsigned long REED_DEBOUNCE_MS      = 500;    // Door state must stay stable for 500ms
+const unsigned long BEAM_DEBOUNCE_MS      = 300;    // Beam must stay broken for 300ms
+const unsigned long BEAM_COOLDOWN_MS      = 2000;   // 2s cooldown between beam toggles
+const unsigned long BEAM_OFFLINE_MS       = 15000;  // Beam stuck LOW > 15s = IR sensor off/unplugged
+
+const unsigned long VIB_WINDOW_MS         = 2000;   // Count vibration pulses over 2-second windows
+const int           VIB_MIN_PULSES        = 3;      // Minimum 3 pulses per 2s window to count as active
+const unsigned long WASH_START_THRESHOLD  = 10000;  // Must vibrate continuously for 10s to mark occupied
+const unsigned long WASH_STOP_THRESHOLD   = 30000;  // 30s without active vibration = wash finished
+
+const unsigned long HEALTH_CHECK_MS       = 5000;   // Check physical sensor connections every 5s
+const unsigned long HEARTBEAT_INTERVAL_MS = 45000;  // Update lastSeen every 45s
+
+// ===============================
+// STATE VARIABLES
+// ===============================
+// Sensor Health States
+bool bathroomSensorOnline           = true;
+bool washerSensorOnline             = true;
+unsigned long lastHealthCheck       = 0;
+
+// Bathroom (Magnetic Reed Switch + IR Break-Beam AND Logic)
+bool bathroomOccupied               = false;
+bool doorClosed                     = false;
+bool beamOccupancyToggle            = false;
+int lastStableReedState             = HIGH;
+int lastRawReedState                = HIGH;
+unsigned long reedChangeTime        = 0;
+
+bool beamBrokenLatched              = false;
+unsigned long beamLowStartTime      = 0;
+unsigned long beamHighStartTime     = 0;
+unsigned long lastBeamTriggerTime   = 0;
+unsigned long lastBathroomHeartbeat = 0;
+
+// Washing Machine (10s Sustained Pulse-Window Detection)
+bool washerOccupied                 = false;
+int vibCount                        = 0;
+int lastVibState                    = LOW;
+unsigned long vibWindowStart        = 0;
+unsigned long vibContinuousStart    = 0;
+unsigned long lastVibrationTime     = 0;
+unsigned long lastWasherHeartbeat   = 0;
+
+// ===============================
+// FIREBASE HTTP PATCH HELPER
+// ===============================
+void patchFirebase(String facilityId, String jsonPayload) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi disconnected. Skipping PATCH.");
+    return;
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  String url = DATABASE_URL + "/facilities/" + facilityId + ".json";
+
+  if (http.begin(client, url)) {
+    http.addHeader("Content-Type", "application/json");
+    int httpCode = http.sendRequest("PATCH", jsonPayload);
+
+    if (httpCode > 0) {
+      Serial.printf("[%s] PATCH %d -> %s\n", facilityId.c_str(), httpCode, jsonPayload.c_str());
+    } else {
+      Serial.printf("[%s] PATCH Failed: %s\n", facilityId.c_str(), http.errorToString(httpCode).c_str());
+    }
+    http.end();
+  }
+}
+
+// ===============================
+// STATUS & HEARTBEAT PAYLOADS
+// ===============================
+void sendStatusChange(String id, String name, String type, bool isOccupied, bool isOnline) {
+  String statusStr = isOnline ? (isOccupied ? "occupied" : "free") : "offline";
+  String onlineStr = isOnline ? "true" : "false";
+
+  String payload = "{";
+  payload += "\"name\":\"" + name + "\",";
+  payload += "\"type\":\"" + type + "\",";
+  payload += "\"status\":\"" + statusStr + "\",";
+  payload += "\"sensorOnline\":" + onlineStr + ",";
+  payload += "\"since\":{\".sv\":\"timestamp\"},";
+  payload += "\"lastSeen\":{\".sv\":\"timestamp\"}";
+  payload += "}";
+
+  patchFirebase(id, payload);
+}
+
+void sendHeartbeat(String id, bool isOnline) {
+  String onlineStr = isOnline ? "true" : "false";
+  String payload = "{\"sensorOnline\":" + onlineStr + ",\"lastSeen\":{\".sv\":\"timestamp\"}}";
+  patchFirebase(id, payload);
+}
+
+// ===============================
+// HARDWARE CONNECTION HEALTH CHECK
+// ===============================
+bool checkPinDriven(int pin) {
+  // Briefly test pull-up vs pull-down: an active powered sensor holds its output steady;
+  // an unplugged/unpowered floating wire flips between HIGH and LOW when pull resistors swap.
+  pinMode(pin, INPUT_PULLUP);
+  delayMicroseconds(50);
+  int readUp = digitalRead(pin);
+
+  pinMode(pin, INPUT_PULLDOWN);
+  delayMicroseconds(50);
+  int readDown = digitalRead(pin);
+
+  return (readUp == readDown); // True if sensor is actively driving the pin
+}
+
+void verifySensorHealth() {
+  unsigned long now = millis();
+
+  // 1. Check Washer Vibration Sensor (SW-420)
+  bool vibConnected = checkPinDriven(WASH_VIBRATION);
+  pinMode(WASH_VIBRATION, INPUT); // Restore normal mode
+
+  if (vibConnected != washerSensorOnline) {
+    washerSensorOnline = vibConnected;
+    if (!washerSensorOnline) {
+      washerOccupied = false;
+      vibContinuousStart = 0;
+      Serial.println("[wm-1] ALERT: Vibration sensor disconnected or off!");
+    } else {
+      Serial.println("[wm-1] Vibration sensor back online.");
+    }
+    sendStatusChange(WASHER_ID, WASHER_NAME, "Washer", washerOccupied, washerSensorOnline);
+    lastWasherHeartbeat = now;
+  }
+
+  // 2. Check Bathroom Sensors (Reed Switch + IR Break-Beam)
+  bool reedConnected = checkPinDriven(REED_SENSOR);
+  pinMode(REED_SENSOR, INPUT_PULLUP); // Restore normal mode
+
+  // IR beam stuck LOW for > 15 seconds indicates IR transmitter/receiver lost power
+  bool irStuckLow = (beamLowStartTime != 0 && (now - beamLowStartTime >= BEAM_OFFLINE_MS));
+  bool newBathroomOnline = (reedConnected && !irStuckLow);
+
+  if (newBathroomOnline != bathroomSensorOnline) {
+    bathroomSensorOnline = newBathroomOnline;
+    if (!bathroomSensorOnline) {
+      bathroomOccupied = false;
+      beamOccupancyToggle = false;
+      Serial.println("[br-1] ALERT: Bathroom sensor disconnected or off!");
+    } else {
+      Serial.println("[br-1] Bathroom sensors back online.");
+    }
+    sendStatusChange(BATHROOM_ID, BATHROOM_NAME, "Bathroom", bathroomOccupied, bathroomSensorOnline);
+    lastBathroomHeartbeat = now;
+  }
+}
+
+// ===============================
+// SETUP
+// ===============================
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(IR_BEAM_SENSOR, INPUT_PULLUP);
+  pinMode(REED_SENSOR, INPUT_PULLUP);
+  pinMode(WASH_VIBRATION, INPUT);
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("Connecting to WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi Connected!");
+
+  int initialReed = digitalRead(REED_SENSOR);
+  lastStableReedState = initialReed;
+  lastRawReedState    = initialReed;
+  doorClosed          = (initialReed == LOW);
+  beamOccupancyToggle = false;
+  bathroomOccupied    = false;
+
+  sendStatusChange(BATHROOM_ID, BATHROOM_NAME, "Bathroom", false, true);
+  sendStatusChange(WASHER_ID, WASHER_NAME, "Washer", false, true);
+
+  unsigned long now     = millis();
+  lastBathroomHeartbeat = now;
+  lastWasherHeartbeat   = now;
+  vibWindowStart        = now;
+  lastVibState          = digitalRead(WASH_VIBRATION);
+
+  Serial.println("QUEUEFREE SYSTEM READY");
+}
+
+// ===============================
+// BATHROOM MONITORING
+// ===============================
+void monitorBathroom() {
+  unsigned long now = millis();
+
+  if (bathroomSensorOnline) {
+    // 1. Magnetic Reed Switch (Door)
+    int rawReed = digitalRead(REED_SENSOR);
+    if (rawReed != lastRawReedState) {
+      reedChangeTime = now;
+      lastRawReedState = rawReed;
+    }
+
+    if ((now - reedChangeTime >= REED_DEBOUNCE_MS) && (rawReed != lastStableReedState)) {
+      lastStableReedState = rawReed;
+      doorClosed = (lastStableReedState == LOW);
+
+      if (!doorClosed) {
+        beamOccupancyToggle = false;
+      }
+    }
+
+    // 2. IR Break-Beam Sensor (Doorway)
+    int beamState = digitalRead(IR_BEAM_SENSOR);
+    if (beamState == LOW) {
+      beamHighStartTime = 0;
+      if (beamLowStartTime == 0) {
+        beamLowStartTime = now;
+      }
+
+      if (!beamBrokenLatched &&
+          (now - beamLowStartTime >= BEAM_DEBOUNCE_MS) &&
+          (now - lastBeamTriggerTime >= BEAM_COOLDOWN_MS)) {
+        beamBrokenLatched   = true;
+        lastBeamTriggerTime = now;
+        beamOccupancyToggle = !beamOccupancyToggle;
+        Serial.printf("[br-1] IR Beam triggered -> beamOccupied = %s\n", beamOccupancyToggle ? "true" : "false");
+      }
+    } else {
+      beamLowStartTime = 0;
+      if (beamBrokenLatched) {
+        if (beamHighStartTime == 0) {
+          beamHighStartTime = now;
+        } else if (now - beamHighStartTime >= 500) {
+          beamBrokenLatched = false;
+          beamHighStartTime = 0;
+        }
+      }
+    }
+
+    // 3. AND Condition: Occupied ONLY if door is closed AND IR beam detected entry
+    bool newBathroomOccupied = (doorClosed && beamOccupancyToggle);
+
+    if (newBathroomOccupied != bathroomOccupied) {
+      bathroomOccupied = newBathroomOccupied;
+      sendStatusChange(BATHROOM_ID, BATHROOM_NAME, "Bathroom", bathroomOccupied, true);
+      lastBathroomHeartbeat = now;
+    }
+  }
+
+  // 45-second heartbeat
+  if (now - lastBathroomHeartbeat >= HEARTBEAT_INTERVAL_MS) {
+    lastBathroomHeartbeat = now;
+    sendHeartbeat(BATHROOM_ID, bathroomSensorOnline);
+  }
+}
+
+// ===============================
+// WASHING MACHINE MONITORING
+// ===============================
+void monitorWasher() {
+  unsigned long now = millis();
+
+  if (washerSensorOnline) {
+    int v = digitalRead(WASH_VIBRATION);
+
+    if (v == HIGH && lastVibState == LOW) {
+      vibCount++;
+    }
+    lastVibState = v;
+
+    if (now - vibWindowStart >= VIB_WINDOW_MS) {
+      if (vibCount >= VIB_MIN_PULSES) {
+        if (vibContinuousStart == 0) {
+          vibContinuousStart = now - VIB_WINDOW_MS;
+        }
+
+        unsigned long activeDuration = now - vibContinuousStart;
+        if (washerOccupied) {
+          lastVibrationTime = now;
+        }
+
+        if (!washerOccupied && (activeDuration >= WASH_START_THRESHOLD)) {
+          washerOccupied = true;
+          lastVibrationTime = now;
+          sendStatusChange(WASHER_ID, WASHER_NAME, "Washer", true, true);
+          lastWasherHeartbeat = now;
+        }
+      } else {
+        vibContinuousStart = 0;
+      }
+
+      vibCount = 0;
+      vibWindowStart = now;
+    }
+
+    if (washerOccupied && (now - lastVibrationTime >= WASH_STOP_THRESHOLD)) {
+      washerOccupied = false;
+      vibContinuousStart = 0;
+      sendStatusChange(WASHER_ID, WASHER_NAME, "Washer", false, true);
+      lastWasherHeartbeat = now;
+    }
+  }
+
+  // 45-second heartbeat
+  if (now - lastWasherHeartbeat >= HEARTBEAT_INTERVAL_MS) {
+    lastWasherHeartbeat = now;
+    sendHeartbeat(WASHER_ID, washerSensorOnline);
+  }
+}
+
+// ===============================
+// MAIN LOOP
+// ===============================
+void loop() {
+  unsigned long now = millis();
+
+  if (now - lastHealthCheck >= HEALTH_CHECK_MS) {
+    lastHealthCheck = now;
+    verifySensorHealth();
+  }
+
+  monitorBathroom();
+  monitorWasher();
+
+  // Red LED turns ON when either facility is occupied
+  digitalWrite(LED_PIN, (bathroomOccupied || washerOccupied) ? HIGH : LOW);
+
+  delay(5);
+}
