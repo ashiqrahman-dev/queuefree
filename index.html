@@ -946,7 +946,7 @@
         if (Date.now() - (occupiedAt[f.id] || Date.now()) < MIN_USE_MS) return q;
         const e = q[ids[0]];
         // the first person had been offered the turn (or said yes), so they have gone in
-        if (e && (e.offeredAt || e.goingAt)) delete q[ids[0]];
+        if (e) { delete e.offeredAt; delete e.goingAt; }
         return q;
       }
       while (ids.length) {
@@ -994,6 +994,15 @@
     }
     function claimSpot(id) { joinQueue(id, true); }
     function leaveQueue(id) { changeQueue(id, q => { delete q[uid]; return q; }); }
+     let scanned = new URLSearchParams(location.search).get('in');
+    setInterval(() => {
+      const f = facilities[scanned];
+      if (!f || f.offline || f.rawStatus !== 'occupied') return;
+      if (order(queues[scanned])[0] !== uid) return;
+      leaveQueue(scanned);
+      showToast('Checked in', f.name);
+      scanned = null;
+    }, 1000);
 
     function waitMin(f, pos) {
       const L = logs.filter(l => logType(l) === f.type && l.end > l.start);
