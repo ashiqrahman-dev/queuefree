@@ -5,8 +5,8 @@
 // ===============================
 // WIFI CONFIGURATION
 // ===============================
-const char* WIFI_SSID     = "iQOO Neo 10R";
-const char* WIFI_PASSWORD = "varun123";
+const char* WIFI_SSID     = "";
+const char* WIFI_PASSWORD = "";
 
 // ===============================
 // FIREBASE REST CONFIGURATION
